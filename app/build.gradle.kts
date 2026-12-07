@@ -13,8 +13,10 @@ android {
         applicationId = "com.akira.island"
         minSdk = 26
         targetSdk = 35
-        versionCode = 53
-        versionName = "1.7.4"
+        val ciVersionCode = providers.gradleProperty("ciVersionCode").orNull?.toIntOrNull()
+        val ciVersionSuffix = providers.gradleProperty("ciVersionSuffix").orNull?.takeIf { it.isNotBlank() }
+        versionCode = ciVersionCode ?: 53
+        versionName = if (ciVersionSuffix != null) "1.7.4-$ciVersionSuffix" else "1.7.4"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
 

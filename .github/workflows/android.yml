@@ -30,35 +30,45 @@ jobs:
       - uses: gradle/actions/setup-gradle@v4
 
       - name: Build release APK
-        run: ./gradlew --no-daemon --max-workers=4 assembleRelease -x lint -x lintVitalRelease
+        run: |
+          short_sha="${GITHUB_SHA::7}"
+          vc=$((53 + GITHUB_RUN_NUMBER))
+          ./gradlew --no-daemon --max-workers=4 assembleRelease -x lint -x lintVitalRelease \
+            "-PciVersionCode=${vc}" "-PciVersionSuffix=r${GITHUB_RUN_NUMBER}.${short_sha}"
 
       - name: Sign APK
         env:
           KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
           KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
         run: |
+          set -euo pipefail
           ks="$RUNNER_TEMP/island.p12"
-          trap 'rm -f "$ks"' EXIT
+          trap 'rm -f "$ks" "$RUNNER_TEMP/aligned.apk"' EXIT
           if [[ -n "$KEYSTORE_BASE64" && -n "$KEYSTORE_PASSWORD" ]]; then
-            printf '%s' "$KEYSTORE_BASE64" | base64 -d > "$ks"
-            pass="$KEYSTORE_PASSWORD"
+            echo "Signing with permanent repository keystore"
+            printf '%s' "$KEYSTORE_BASE64" | tr -d '\r\n' | base64 -d > "$ks"
+            export SIGN_PASS="$KEYSTORE_PASSWORD"
+          elif [[ "${{ github.repository }}" == "fatxlist/Dynamic-Island-" ]]; then
+            echo "::error::Missing KEYSTORE_BASE64 or KEYSTORE_PASSWORD secrets; refusing ephemeral key"
+            exit 1
           else
-            pass="island-ci-temp"
+            export SIGN_PASS="island-ci-temp"
             keytool -genkeypair -v -keystore "$ks" -storetype PKCS12 -alias island \
               -keyalg RSA -keysize 2048 -validity 3650 \
-              -storepass "$pass" -keypass "$pass" -dname "CN=DynamicIsland,O=CI" >/dev/null 2>&1
+              -storepass:env SIGN_PASS -keypass:env SIGN_PASS -dname "CN=DynamicIsland,O=CI" >/dev/null 2>&1
           fi
           bt=$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -1)
           mkdir -p out
+          out_apk="out/DynamicIsland-1.7.4-r${GITHUB_RUN_NUMBER}-${GITHUB_SHA::7}.apk"
           "$bt/zipalign" -f 4 app/build/outputs/apk/release/app-release-unsigned.apk "$RUNNER_TEMP/aligned.apk"
           "$bt/apksigner" sign --ks "$ks" --ks-type PKCS12 --ks-key-alias island \
-            --ks-pass "pass:$pass" --key-pass "pass:$pass" \
-            --out out/DynamicIsland-release.apk "$RUNNER_TEMP/aligned.apk"
-          "$bt/apksigner" verify --verbose --print-certs out/DynamicIsland-release.apk
+            --ks-pass env:SIGN_PASS --key-pass env:SIGN_PASS \
+            --out "$out_apk" "$RUNNER_TEMP/aligned.apk"
+          "$bt/apksigner" verify --verbose --print-certs "$out_apk"
 
       - uses: actions/upload-artifact@v4
         with:
           name: DynamicIsland-release-apk
-          path: out/DynamicIsland-release.apk
+          path: out/*.apk
           retention-days: 3
           compression-level: 0
