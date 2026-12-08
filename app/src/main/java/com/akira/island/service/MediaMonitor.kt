@@ -250,6 +250,7 @@ class MediaMonitor(private val context: Context) {
             missingMetadataJob?.cancel()
             hideJob?.cancel()
             hiddenKey = null
+            pendingHideKey = null
             requestedArtwork = null
             decodedArtworkKey = null
         }
@@ -321,32 +322,25 @@ class MediaMonitor(private val context: Context) {
             sessionToken = chosen.sessionToken.takeIf { chosen.packageName == SPOTIFY_PACKAGE },
         )
 
-        // На паузе карточка держится ещё немного и уходит, как на iPhone
+        // Keep paused media in IslandBus.media so the 5-second grace timer in IslandOverlay can show it
+        // and tapping the notch can reopen the paused track cleanly.
         if (playing || loading) {
             hideJob?.cancel()
             hiddenKey = null
+            pendingHideKey = null
         } else {
-            if (hiddenKey == key) {
-                publish(null)
-                return
+            hiddenKey = key
+            pendingHideKey = null
+            val pausedInfo = info.copy(playing = false, loading = false)
+            if (shouldPublishMediaUpdate(prev, pausedInfo, now)) {
+                IslandBus.media.value = pausedInfo
             }
-            if (hideJob?.isActive != true || pendingHideKey != key) {
-                hideJob?.cancel()
-                pendingHideKey = key
-                hideJob = scope.launch {
-                    delay(PAUSE_KEEP_MS)
-                    // Never remove a paused player while the user is reading/using its expanded card.
-                    while (IslandBus.expanded.value && IslandBus.focus.value == "media") {
-                        combine(IslandBus.expanded, IslandBus.focus) { expanded, focus -> !expanded || focus != "media" }.first { it }
-                        delay(PAUSE_KEEP_MS)
-                    }
-                    hiddenKey = key
-                    publish(null)
-                }
-            }
+            requestArtwork(key, art)
+            if (key != lyricsKey) loadLyrics(pausedInfo)
+            return
         }
 
-        if (shouldPublishMediaUpdate(IslandBus.media.value, info, SystemClock.elapsedRealtime())) {
+        if (shouldPublishMediaUpdate(prev, info, now)) {
             publish(info)
         }
         requestArtwork(key, art)
@@ -563,7 +557,7 @@ class MediaMonitor(private val context: Context) {
     }
 
     private companion object {
-        const val PAUSE_KEEP_MS = 45_000L
+        const val PAUSE_KEEP_MS = 5_000L
         val DislikeWords = Regex("dislike|не нрав|thumbs?.?down|ban|block")
         val LikeWords = Regex("like|нрав|favou?rite|heart|thumbs?.?up|любим|избран")
         val UndoWords = Regex("unlike|un_like|undo|remove|убрать|удалить|отмен")
