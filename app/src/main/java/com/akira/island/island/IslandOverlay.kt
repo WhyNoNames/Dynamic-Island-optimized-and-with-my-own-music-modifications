@@ -323,10 +323,31 @@ fun IslandOverlay(
     LaunchedEffect(expanded) {
         if (expanded) IslandBus.chargingPulse.value = null
     }
+
+    var pauseHideAt by remember { mutableLongStateOf(0L) }
+    var pauseClockNow by remember { mutableLongStateOf(0L) }
+    val m = media
+    LaunchedEffect(m?.key, m?.playing, m?.loading) {
+        if (m != null && !m.playing && !m.loading) {
+            val startedAt = SystemClock.elapsedRealtime()
+            pauseHideAt = startedAt + 5_000L
+            while (true) {
+                val now = SystemClock.elapsedRealtime()
+                pauseClockNow = now
+                if (now >= pauseHideAt) break
+                delay(100L)
+            }
+        } else {
+            pauseHideAt = 0L
+        }
+    }
+    val pausedGraceActive = m != null && !m.playing && !m.loading && pauseClockNow < pauseHideAt
+    val allowPausedMedia = m != null && (m.playing || m.loading || pausedGraceActive || (expanded && focus == "media"))
+
     val acts = remember(
         call, callHidden, notice, s, foreground, timer, payReady, torch,
-        liveActive, stopwatch, chronoActive, media, progress, hotspot,
-        charging, inbox, nextAlarm, alarmNow, focus, pinned,
+        liveActive, stopwatch, chronoActive, m, allowPausedMedia, progress, hotspot,
+        charging, inbox, nextAlarm, alarmNow, focus, pinned, expanded,
     ) {
         buildList {
             // Входящий звонок важнее всего, как на iPhone
@@ -350,8 +371,7 @@ fun IslandOverlay(
             stopwatch?.let { persistent += Act.StopwatchA(it) }
             chronoActive.filter { if (it.recording) s.cardRecording else s.cardTimer }
                 .maxByOrNull { it.postTime }?.let { persistent += Act.ChronoA(it) }
-            val m = media
-            if (s.cardMedia && m != null && !(s.hideWhenPlayerOpen && foreground == m.pkg)) {
+            if (m != null && s.cardMedia && allowPausedMedia && !(s.hideWhenPlayerOpen && foreground == m.pkg)) {
                 val at = if (s.preferMusic && (m.playing || m.loading)) persistent.indexOfFirst {
                     it !is Act.PayA && it !is Act.CallA && !(it is Act.TimerA && it.t.ringing)
                 }.let { if (it < 0) persistent.size else it } else persistent.size
@@ -405,7 +425,6 @@ fun IslandOverlay(
     else secondaryWithPendingAlarm(acts, primary)
         ?: charging?.takeIf { it.brief && primary !is Act.ChargingA }
     val showExpanded = expanded && !primary.transient && !incoming && !calibrating && !(s.collapseOnShade && shadeOpen)
-    val h = s.heightDp.dp
 
     // Пузырь уходит с анимацией, поэтому помним последнюю активность в нём
     val lastSecondary = remember { arrayOfNulls<Act>(1) }
@@ -457,6 +476,7 @@ fun IslandOverlay(
     val timedHidden = autoHideEligible && idleTimedOut
     // Explicitly hiding the empty capsule retains its previous non-interactive behavior.
     val hidden = timedHidden || s.hideIdle && primary is Act.Idle && secondary == null && !showExpanded && !calibrating && !(s.evLock && keyguard)
+    val idleHidden = hidden && !timedHidden
     val idleRateVisible = s.idleNetworkRate && !hidden && !showExpanded && !keyguard && !calibrating &&
         !(s.collapseOnShade && shadeOpen) && primary is Act.Idle
     if (onIdleNetworkVisible != null) {
@@ -465,12 +485,25 @@ fun IslandOverlay(
             onDispose { onIdleNetworkVisible(false) }
         }
     }
+
     val wakeBounds = remember { mutableStateOf(Rect.Zero) }
+    var wakeUntil by remember { mutableLongStateOf(0L) }
+    var wakeNow by remember { mutableLongStateOf(0L) }
+    LaunchedEffect(wakeUntil) {
+        while (true) {
+            val now = SystemClock.elapsedRealtime()
+            wakeNow = now
+            if (now >= wakeUntil) break
+            delay(100L)
+        }
+    }
+    val waking = wakeNow < wakeUntil
 
     // Спрятанный остров не ловит касания, даже пока уходит
     if (hidden) {
         SideEffect {
-            onBodyBounds(if (timedHidden) wakeBounds.value else Rect.Zero)
+            val wake = wakeBounds.value
+            onBodyBounds(if (wake != Rect.Zero) wake else Rect.Zero)
             onBubbleBounds(Rect.Zero)
         }
     }
@@ -494,28 +527,59 @@ fun IslandOverlay(
         if (!calibrating) PayEffects(primary, { body.value }, s)
         // Пасхалка: свечение за островом, вспышки и звёзды поверх
         if (eggOn) EggGlow { body.value }
-        // «Скрывать пустой остров»: он не пропадает рывком, а уходит в камеру и выходит из неё
+        // Закрывается в вырез и выходит из него той же анимацией от центра сверху
         val top = TransformOrigin(0.5f, 0f)
+        val notchAnimSpec = spring<Float>(dampingRatio = 0.82f, stiffness = 340f)
         val nonTransientActs = remember(acts) { acts.filterNot { it.transient } }
         val activitiesRef = remember { arrayOf<List<Act>>(emptyList()) }
         SideEffect { activitiesRef[0] = nonTransientActs }
         val getActivities: () -> List<Act> = remember { { activitiesRef[0] } }
         AnimatedVisibility(
-            !hidden,
-            enter = if (s.reduceEffects) fadeIn() else scaleIn(islandSpec(s), initialScale = 0.3f, transformOrigin = top) + fadeIn(tween(120)),
-            exit = if (s.reduceEffects) fadeOut() else scaleOut(islandSpec(s), targetScale = 0.3f, transformOrigin = top) + fadeOut(tween(160)),
+            !hidden || waking || showExpanded,
+            enter = if (s.reduceEffects) {
+                fadeIn(tween(150))
+            } else {
+                scaleIn(
+                    animationSpec = notchAnimSpec,
+                    initialScale = 0.25f,
+                    transformOrigin = top,
+                ) + fadeIn(tween(170, easing = FastOutSlowInEasing))
+            },
+            exit = if (s.reduceEffects) {
+                fadeOut(tween(150))
+            } else {
+                scaleOut(
+                    animationSpec = tween(210, easing = FastOutSlowInEasing),
+                    targetScale = 0.25f,
+                    transformOrigin = top,
+                ) + fadeOut(tween(160))
+            },
         ) {
             val bubble = lastSecondary[0]?.withoutChargingWave(showExpanded)
             IslandRow(slot, s, primary, showExpanded, lyrics, battery, bubbleVisible, bubble, calibrating,
                 onBody, onBubble, onBackdropShape, onBackdropSampler, rotation, getActivities = getActivities)
         }
-        if (timedHidden) CameraWakeTarget(s, onBounds = { r ->
+        val wakeContext = LocalContext.current
+        if (timedHidden || idleHidden) CameraWakeTarget(s, onBounds = { r ->
             wakeBounds.value = r
             onBodyBounds(r)
         }) {
-            IslandBus.lastTouch = SystemClock.elapsedRealtime()
+            val now = SystemClock.elapsedRealtime()
+            IslandBus.lastTouch = now
             idleTimedOut = false
             idleWakeRevision++
+            wakeNow = now
+            wakeUntil = now + 4_000L
+            val storedMedia = IslandBus.media.value
+            if (storedMedia != null) {
+                Controls.expand("media")
+            } else {
+                val pm = wakeContext.packageManager
+                val fallbackPkg = listOf("com.msob7y.namida", "com.spotify.music")
+                    .firstOrNull { pm.getLaunchIntentForPackage(it) != null }
+                    ?: "com.msob7y.namida"
+                Controls.openApp(wakeContext, fallbackPkg)
+            }
         }
         if (eggOn) {
             EggSparks { body.value }
@@ -1454,7 +1518,6 @@ fun expandedWidth(screen: Dp, s: IslandSettings): Dp {
     val full = (screen - 22.dp).coerceAtMost(460.dp)
     return (full * (s.expandedWidthPercent.coerceIn(60, 100) / 100f)).coerceAtLeast((s.widthDp.dp + 60.dp).coerceAtMost(full))
 }
-
 
 /** Stable aggregate: notification update times must not switch between downloads every second. */
 internal fun groupedProgress(items: List<com.akira.island.core.ProgressInfo>): com.akira.island.core.ProgressInfo? {
